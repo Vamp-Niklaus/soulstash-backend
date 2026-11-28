@@ -79,6 +79,13 @@ func (s *Server) handleKartoonsResolveStream(w http.ResponseWriter, r *http.Requ
 	}
 
 	token := kartoonsStremioToken()
+	tokenSource := "fallback"
+	if os.Getenv("KARTOONS_TOKEN") != "" {
+		tokenSource = "env"
+	}
+	s.logger.Info("[Kartoons Stream Resolver] request",
+		slog.String("type", typ), slog.String("id", targetID), slog.String("slug", slug),
+		slog.String("stremioTokenSource", tokenSource), slog.Bool("bearerConfigured", kartoons.Default.Enabled()))
 	stremioURL := "https://api.kartoons.me/api/stremio/stream/" +
 		url.PathEscape(typ) + "/" + url.PathEscape(targetID) + ".json?token=" + url.QueryEscape(token)
 
@@ -109,6 +116,8 @@ func (s *Server) handleKartoonsResolveStream(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if status != http.StatusOK {
+		s.logger.Warn("[Kartoons Stream Resolver] upstream returned non-200",
+			slog.Int("status", status), slog.String("id", targetID), slog.String("body", kartoonsSnippet(body)))
 		writeJSON(status, map[string]any{"success": false, "streams": []kartoonsStream{}})
 		return
 	}
@@ -121,6 +130,24 @@ func (s *Server) handleKartoonsResolveStream(w http.ResponseWriter, r *http.Requ
 		} `json:"streams"`
 	}
 	_ = json.Unmarshal(body, &stremio)
+
+	// Stremio answers 200 with an empty list when it rejects the addon token (or has no streams
+	// for this id), so an empty list is not proof the call worked. Log what came back, then retry
+	// once on the other Kartoons host to tell a host/IP problem from a token/episode problem.
+	if len(stremio.Streams) == 0 {
+		s.logger.Warn("[Kartoons Stream Resolver] upstream returned no streams",
+			slog.String("host", "api.kartoons.me"), slog.String("id", targetID), slog.Int("bodyLen", len(body)),
+			slog.String("body", kartoonsSnippet(body)), slog.String("stremioTokenSource", tokenSource), slog.Int("stremioTokenLen", len(token)))
+		altURL := "https://api.kartoons.to/api/stremio/stream/" +
+			url.PathEscape(typ) + "/" + url.PathEscape(targetID) + ".json?token=" + url.QueryEscape(token)
+		altBody, altStatus, altErr := kartoonsFetch(ctx, altURL, nil, 6*time.Second)
+		if altErr == nil && altStatus == http.StatusOK {
+			_ = json.Unmarshal(altBody, &stremio)
+		}
+		s.logger.Info("[Kartoons Stream Resolver] retried on api.kartoons.to",
+			slog.Int("status", altStatus), slog.Int("streams", len(stremio.Streams)),
+			slog.String("body", kartoonsSnippet(altBody)), slog.Any("error", altErr))
+	}
 
 	hopHeaders := map[string]string{
 		"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
@@ -171,11 +198,13 @@ func (s *Server) handleKartoonsResolveStream(w http.ResponseWriter, r *http.Requ
 
 	if len(playable) == 0 {
 		s.logger.Warn("[Kartoons Stream Resolver] no playable streams",
-			slog.Int("upstreamStatus", status), slog.Int("bodyLen", len(body)))
+			slog.Int("upstreamStatus", status), slog.Int("bodyLen", len(body)), slog.String("body", kartoonsSnippet(body)))
 		writeJSON(http.StatusBadGateway, map[string]any{"success": false, "streams": []kartoonsStream{}})
 		return
 	}
 
+	s.logger.Info("[Kartoons Stream Resolver] resolved",
+		slog.String("id", targetID), slog.Int("upstreamStreams", len(stremio.Streams)), slog.Int("returned", len(playable)))
 	writeJSON(http.StatusOK, map[string]any{"success": true, "streams": playable})
 }
 
@@ -238,6 +267,13 @@ func (s *Server) handleKartoonsProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
+	if status != http.StatusOK {
+		s.logger.Info("[Kartoons Proxy] upstream non-200", slog.String("path", rest), slog.Int("status", status))
+	}
+	if first == "stremio" && len(body) <= 300 {
+		// Only small bodies are logged, so signed stream URLs never end up in the logs.
+		s.logger.Info("[Kartoons Proxy] stremio response", slog.String("path", rest), slog.Int("status", status), slog.String("body", kartoonsSnippet(body)))
+	}
 	if status == http.StatusOK {
 		w.Header().Set("Cache-Control", "public, max-age=60")
 	}
@@ -306,3 +342,14 @@ func kartoonsFetchLimit(parent context.Context, rawURL string, headers map[strin
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	return body, resp.StatusCode, err
 }
+
+// kartoonsSnippet returns the first part of an upstream body so it can be logged safely.
+func kartoonsSnippet(body []byte) string {
+	const maxLen = 200
+	text := strings.TrimSpace(string(body))
+	if len(text) > maxLen {
+		text = text[:maxLen] + "..."
+	}
+	return text
+}
+

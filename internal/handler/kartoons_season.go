@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -18,9 +19,9 @@ import (
 
 // Kartoons merge for series detail and season endpoints.
 //
-// Series match: normalized titles must be exactly equal. Text in parentheses counts
+// Series match: normalized titles must be equal, ignoring repeated letters (Hadi = Haddi). Text in parentheses counts
 // as an alternate title ("Pakdam Pakdai (Rat-A-Tat)" matches "Pakdam Pakdai" and
-// "Rat-A-Tat"). Years are compared only when both sides have one. Posters are ignored.
+// "Rat-A-Tat"). Years are compared only when both sides have one, and may differ by 1. Posters are ignored.
 //
 // Series detail: the title comes from Kartoons when matched. Seasons are the union of
 // TMDB seasons and Kartoons seasons; a season that exists only on Kartoons is added.
@@ -192,16 +193,20 @@ func ksFindShow(ctx context.Context, names []string, year int) (map[string]any, 
 			}
 			seenSlug[slug] = true
 			if ksShowMatches(c, names, year) {
+					slog.Info("[Kartoons] matched Kartoons show", slog.String("slug", slug), slog.Any("names", names), slog.Int("year", year))
 				return c, true
 			}
 		}
 	}
+	slog.Warn("[Kartoons] no matching Kartoons show for TMDB title",
+		slog.Any("names", names), slog.Int("year", year), slog.Any("searchTerms", terms))
+
 	return nil, false
 }
 
 func ksShowMatches(c map[string]any, names []string, year int) bool {
 	kYear := ksYear(ksFirstNonEmpty(c["startYear"], c["releaseYear"]))
-	if year != 0 && kYear != 0 && year != kYear {
+	if year != 0 && kYear != 0 && (year-kYear > 1 || kYear-year > 1) {
 		return false
 	}
 	kTitles := ksTitleVariants(ksString(c["title"]))
@@ -211,13 +216,29 @@ func ksShowMatches(c map[string]any, names []string, year int) bool {
 			continue
 		}
 		for _, kt := range kTitles {
-			if kt != "" && kt == nn {
+			if kt != "" && (kt == nn || (len(nn) >= 6 && ksLoose(kt) == ksLoose(nn))) {
 				return true
 			}
 		}
 	}
 	return false
 }
+
+// ksLoose collapses repeated letters ("haddi mera buddy" -> "hadi mera budy") so a doubled
+// letter in one spelling (Hadi/Haddi) does not stop an otherwise identical title from matching.
+func ksLoose(s string) string {
+	var b strings.Builder
+	var prev rune
+	for _, r := range s {
+		if r == prev && r >= 'a' && r <= 'z' {
+			continue
+		}
+		b.WriteRune(r)
+		prev = r
+	}
+	return b.String()
+}
+
 
 // ksTitleVariants returns the full title, the title without parentheses, and the text inside them.
 func ksTitleVariants(title string) []string {
