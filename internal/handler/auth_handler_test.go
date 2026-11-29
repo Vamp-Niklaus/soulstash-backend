@@ -233,6 +233,27 @@ func (m *mockUserRepo) RemoveWatchedEpisode(ctx context.Context, userID, epKey s
 	return nil
 }
 
+func (m *mockUserRepo) GetStreamPreferences(ctx context.Context, userID string) (map[string]any, error) {
+	u, err := m.FindByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if len(u.StreamPreferences) == 0 {
+		return domain.EmptyStreamPreferences(), nil
+	}
+	return domain.MergeStreamPreferences(u.StreamPreferences, nil), nil
+}
+
+func (m *mockUserRepo) SaveStreamPreferences(ctx context.Context, userID string, payload map[string]any) (map[string]any, error) {
+	u, err := m.FindByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	merged := domain.MergeStreamPreferences(u.StreamPreferences, payload)
+	u.StreamPreferences = merged
+	return merged, nil
+}
+
 func setupTestAuthRouter() (chi.Router, *handler.AuthHandler, string) {
 	secret := "test-jwt-secret-key-at-least-32-chars-long"
 	repo := newMockUserRepo()
@@ -439,4 +460,85 @@ func TestWatchProgressAndWatchedEpisodesSync(t *testing.T) {
 	delWeRec := httptest.NewRecorder()
 	r.ServeHTTP(delWeRec, delWeReq)
 	require.Equal(t, http.StatusOK, delWeRec.Code)
+}
+
+func TestStreamPreferencesSync(t *testing.T) {
+	r, _, _ := setupTestAuthRouter()
+
+	regReq := httptest.NewRequest(http.MethodPost, "/api/auth/register", bytes.NewBufferString(`{"username":"streamer","password":"password123","fullName":"Stream User"}`))
+	regReq.Header.Set("Content-Type", "application/json")
+	regRec := httptest.NewRecorder()
+	r.ServeHTTP(regRec, regReq)
+	require.Equal(t, http.StatusCreated, regRec.Code)
+
+	var regResp service.AuthResult
+	require.NoError(t, json.NewDecoder(regRec.Body).Decode(&regResp))
+	token := regResp.Token
+
+	// 1. Save Ep 1 stream = h1 (series) + movie stream = vidbolt (movie) + animeIds
+	p1 := `{
+		"movieDeltas": {"vidbolt": 2},
+		"seriesDeltas": {"h1": 1},
+		"itemStreams": {
+			"movie:550": {"sourceKey": "vidbolt", "updatedAt": 1000},
+			"series:1399:s1:e1": {"sourceKey": "h1", "updatedAt": 1000}
+		},
+		"seriesLastStreams": {
+			"1399": {"sourceKey": "h1", "updatedAt": 1000}
+		},
+		"animeIds": {
+			"tmdb:series:37854": {"anilistId": 21, "malId": 21, "updatedAt": 1000}
+		}
+	}`
+	req1 := httptest.NewRequest(http.MethodPost, "/api/auth/stream-preferences", bytes.NewBufferString(p1))
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("Authorization", "Bearer "+token)
+	rec1 := httptest.NewRecorder()
+	r.ServeHTTP(rec1, req1)
+	require.Equal(t, http.StatusOK, rec1.Code)
+
+	// 2. Switch Ep 2 to vidlink and update seriesLastStreams to vidlink (Ep 1 must remain h1)
+	p2 := `{
+		"seriesDeltas": {"vidlink": 1},
+		"itemStreams": {
+			"series:1399:s1:e2": {"sourceKey": "vidlink", "updatedAt": 2000}
+		},
+		"seriesLastStreams": {
+			"1399": {"sourceKey": "vidlink", "updatedAt": 2000}
+		}
+	}`
+	req2 := httptest.NewRequest(http.MethodPost, "/api/auth/stream-preferences", bytes.NewBufferString(p2))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Authorization", "Bearer "+token)
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, req2)
+	require.Equal(t, http.StatusOK, rec2.Code)
+
+	// 3. Verify GET returns merged state cleanly
+	getReq := httptest.NewRequest(http.MethodGet, "/api/auth/stream-preferences", nil)
+	getReq.Header.Set("Authorization", "Bearer "+token)
+	getRec := httptest.NewRecorder()
+	r.ServeHTTP(getRec, getReq)
+	require.Equal(t, http.StatusOK, getRec.Code)
+
+	var prefs map[string]any
+	require.NoError(t, json.NewDecoder(getRec.Body).Decode(&prefs))
+
+	movieCounts := prefs["movieCounts"].(map[string]any)
+	seriesCounts := prefs["seriesCounts"].(map[string]any)
+	assert.Equal(t, float64(2), movieCounts["vidbolt"])
+	assert.Nil(t, movieCounts["h1"])
+	assert.Equal(t, float64(1), seriesCounts["h1"])
+	assert.Equal(t, float64(1), seriesCounts["vidlink"])
+
+	itemStreams := prefs["itemStreams"].(map[string]any)
+	assert.Equal(t, "h1", itemStreams["series:1399:s1:e1"].(map[string]any)["sourceKey"])
+	assert.Equal(t, "vidlink", itemStreams["series:1399:s1:e2"].(map[string]any)["sourceKey"])
+	assert.Equal(t, "vidbolt", itemStreams["movie:550"].(map[string]any)["sourceKey"])
+
+	seriesLast := prefs["seriesLastStreams"].(map[string]any)
+	assert.Equal(t, "vidlink", seriesLast["1399"].(map[string]any)["sourceKey"])
+
+	animeIDs := prefs["animeIds"].(map[string]any)
+	assert.Equal(t, float64(21), animeIDs["tmdb:series:37854"].(map[string]any)["malId"])
 }

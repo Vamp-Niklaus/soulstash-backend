@@ -55,6 +55,8 @@ func (h *AuthHandler) RegisterRoutes(r chi.Router) {
 		protected.Get("/watched-episodes", h.GetWatchedEpisodes)
 		protected.Post("/watched-episodes", h.SaveWatchedEpisodes)
 		protected.Delete("/watched-episodes/{key}", h.DeleteWatchedEpisode)
+		protected.Get("/stream-preferences", h.GetStreamPreferences)
+		protected.Post("/stream-preferences", h.SaveStreamPreferences)
 	})
 }
 
@@ -369,6 +371,39 @@ func (h *AuthHandler) DeleteWatchedEpisode(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"success": true})
+}
+
+func (h *AuthHandler) GetStreamPreferences(w http.ResponseWriter, r *http.Request) {
+	user := middleware.GetUserFromContext(r.Context())
+	if user == nil {
+		writeError(w, http.StatusUnauthorized, "Access token required")
+		return
+	}
+	prefs, err := h.authService.GetStreamPreferences(r.Context(), user.UserID)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, prefs)
+}
+
+func (h *AuthHandler) SaveStreamPreferences(w http.ResponseWriter, r *http.Request) {
+	user := middleware.GetUserFromContext(r.Context())
+	if user == nil {
+		writeError(w, http.StatusUnauthorized, "Access token required")
+		return
+	}
+	var payload map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	merged, err := h.authService.SaveStreamPreferences(r.Context(), user.UserID, payload)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, merged)
 }
 
 func (h *AuthHandler) SendOTP(w http.ResponseWriter, r *http.Request) {

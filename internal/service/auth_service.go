@@ -42,6 +42,8 @@ type AuthService interface {
 	GetWatchedEpisodes(ctx context.Context, userID string) ([]string, error)
 	AddWatchedEpisodes(ctx context.Context, userID string, epKeys []string) error
 	RemoveWatchedEpisode(ctx context.Context, userID, epKey string) error
+	GetStreamPreferences(ctx context.Context, userID string) (map[string]any, error)
+	SaveStreamPreferences(ctx context.Context, userID string, payload map[string]any) (map[string]any, error)
 }
 
 type AuthResult struct {
@@ -660,4 +662,12 @@ func (s *authService) AddWatchedEpisodes(ctx context.Context, userID string, epK
 
 func (s *authService) RemoveWatchedEpisode(ctx context.Context, userID, epKey string) error {
 	return s.userRepo.RemoveWatchedEpisode(ctx, userID, epKey)
+}
+
+func (s *authService) GetStreamPreferences(ctx context.Context, userID string) (map[string]any, error) {
+	return s.userRepo.GetStreamPreferences(ctx, userID)
+}
+
+func (s *authService) SaveStreamPreferences(ctx context.Context, userID string, payload map[string]any) (map[string]any, error) {
+	return s.userRepo.SaveStreamPreferences(ctx, userID, payload)
 }

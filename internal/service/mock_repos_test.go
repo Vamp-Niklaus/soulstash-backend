@@ -170,6 +170,14 @@ func (m *mockUserRepo) RemoveWatchedEpisode(ctx context.Context, userID, epKey s
 	return nil
 }
 
+func (m *mockUserRepo) GetStreamPreferences(ctx context.Context, userID string) (map[string]any, error) {
+	return domain.EmptyStreamPreferences(), nil
+}
+
+func (m *mockUserRepo) SaveStreamPreferences(ctx context.Context, userID string, payload map[string]any) (map[string]any, error) {
+	return domain.MergeStreamPreferences(nil, payload), nil
+}
+
 type mockCollectionRepo struct {
 	mu   sync.Mutex
 	user *domain.User

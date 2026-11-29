@@ -37,6 +37,8 @@ type UserRepository interface {
 	GetWatchedEpisodes(ctx context.Context, userID string) ([]string, error)
 	AddWatchedEpisodes(ctx context.Context, userID string, epKeys []string) error
 	RemoveWatchedEpisode(ctx context.Context, userID, epKey string) error
+	GetStreamPreferences(ctx context.Context, userID string) (map[string]any, error)
+	SaveStreamPreferences(ctx context.Context, userID string, payload map[string]any) (map[string]any, error)
 }
 
 type mongoUserRepo struct {
@@ -433,4 +435,34 @@ func (r *mongoUserRepo) RemoveWatchedEpisode(ctx context.Context, userID, epKey 
 		"$set":  bson.M{"updatedAt": time.Now()},
 	})
 	return err
+}
+
+func (r *mongoUserRepo) GetStreamPreferences(ctx context.Context, userID string) (map[string]any, error) {
+	user, err := r.FindByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if len(user.StreamPreferences) == 0 {
+		return domain.EmptyStreamPreferences(), nil
+	}
+	return domain.MergeStreamPreferences(user.StreamPreferences, nil), nil
+}
+
+func (r *mongoUserRepo) SaveStreamPreferences(ctx context.Context, userID string, payload map[string]any) (map[string]any, error) {
+	user, err := r.FindByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	merged := domain.MergeStreamPreferences(user.StreamPreferences, payload)
+	coll := r.db.Collection(mongodb.CollectionUsers)
+	_, err = coll.UpdateOne(ctx, userFilter(userID), bson.M{
+		"$set": bson.M{
+			"streamPreferences": merged,
+			"updatedAt":         time.Now(),
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return merged, nil
 }

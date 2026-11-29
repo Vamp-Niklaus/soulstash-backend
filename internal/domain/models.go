@@ -32,6 +32,7 @@ type User struct {
 	Following            []string         `bson:"following" json:"following"`
 	WatchProgress        []map[string]any `bson:"watchProgress,omitempty" json:"watchProgress,omitempty"`
 	WatchedEpisodes      []string         `bson:"watchedEpisodes,omitempty" json:"watchedEpisodes,omitempty"`
+	StreamPreferences    map[string]any   `bson:"streamPreferences,omitempty" json:"streamPreferences,omitempty"`
 	CreatedAt            time.Time        `bson:"createdAt" json:"createdAt"`
 	UpdatedAt            time.Time        `bson:"updatedAt" json:"updatedAt"`
 }
