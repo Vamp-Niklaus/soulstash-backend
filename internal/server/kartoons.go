@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -17,11 +16,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 )
-
-// kartoonsToken is the Stremio addon token used by the Kartoons source.
-// Prefer setting KARTOONS_TOKEN in the environment; the fallback matches the
-// value from the retired Node backend so behavior is unchanged until it is set.
-const kartoonsTokenFallback = "OK_DGA031TQOAsyYaGa3LrOu9xdIjNCDRsxbos0-XCs"
 
 var (
 	kartoonsHTTP        = &http.Client{Timeout: 10 * time.Second}
@@ -78,15 +72,11 @@ func (s *Server) handleKartoonsResolveStream(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	token := kartoonsStremioToken()
-	tokenSource := "fallback"
-	if os.Getenv("KARTOONS_TOKEN") != "" {
-		tokenSource = "env"
-	}
+	token, tokenSource := kartoons.Default.StremioToken()
 	s.logger.Info("[Kartoons Stream Resolver] request",
 		slog.String("type", typ), slog.String("id", targetID), slog.String("slug", slug),
 		slog.String("stremioTokenSource", tokenSource), slog.Bool("bearerConfigured", kartoons.Default.Enabled()))
-	stremioURL := "https://api.kartoons.me/api/stremio/stream/" +
+	stremioURL := "https://api.kartoons.to/api/stremio/stream/" +
 		url.PathEscape(typ) + "/" + url.PathEscape(targetID) + ".json?token=" + url.QueryEscape(token)
 
 	// One quick retry: the upstream occasionally hiccups, and the frontend would otherwise
@@ -136,15 +126,15 @@ func (s *Server) handleKartoonsResolveStream(w http.ResponseWriter, r *http.Requ
 	// once on the other Kartoons host to tell a host/IP problem from a token/episode problem.
 	if len(stremio.Streams) == 0 {
 		s.logger.Warn("[Kartoons Stream Resolver] upstream returned no streams",
-			slog.String("host", "api.kartoons.me"), slog.String("id", targetID), slog.Int("bodyLen", len(body)),
+			slog.String("host", "api.kartoons.to"), slog.String("id", targetID), slog.Int("bodyLen", len(body)),
 			slog.String("body", kartoonsSnippet(body)), slog.String("stremioTokenSource", tokenSource), slog.Int("stremioTokenLen", len(token)))
-		altURL := "https://api.kartoons.to/api/stremio/stream/" +
+		altURL := "https://api.kartoons.me/api/stremio/stream/" +
 			url.PathEscape(typ) + "/" + url.PathEscape(targetID) + ".json?token=" + url.QueryEscape(token)
 		altBody, altStatus, altErr := kartoonsFetch(ctx, altURL, nil, 6*time.Second)
 		if altErr == nil && altStatus == http.StatusOK {
 			_ = json.Unmarshal(altBody, &stremio)
 		}
-		s.logger.Info("[Kartoons Stream Resolver] retried on api.kartoons.to",
+		s.logger.Info("[Kartoons Stream Resolver] retried on api.kartoons.me",
 			slog.Int("status", altStatus), slog.Int("streams", len(stremio.Streams)),
 			slog.String("body", kartoonsSnippet(altBody)), slog.Any("error", altErr))
 	}
@@ -208,12 +198,10 @@ func (s *Server) handleKartoonsResolveStream(w http.ResponseWriter, r *http.Requ
 	writeJSON(http.StatusOK, map[string]any{"success": true, "streams": playable})
 }
 
-// kartoonsStremioToken is the Stremio addon token (env KARTOONS_TOKEN, else the fallback).
+// kartoonsStremioToken returns the active Stremio addon token (MongoDB > KARTOONS_TOKEN > default).
 func kartoonsStremioToken() string {
-	if token := os.Getenv("KARTOONS_TOKEN"); token != "" {
-		return token
-	}
-	return kartoonsTokenFallback
+	token, _ := kartoons.Default.StremioToken()
+	return token
 }
 
 // handleKartoonsProxy serves GET /api/kartoons/proxy/*. The frontend calls this instead of

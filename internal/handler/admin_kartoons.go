@@ -22,8 +22,11 @@ func maskToken(t string) string {
 
 type kartoonsTokensView struct {
 	Configured       bool       `json:"configured"`
+	StremioConfigured bool      `json:"stremio_configured"`
 	AccessMasked     string     `json:"access_token_masked"`
 	RefreshMasked    string     `json:"refresh_token_masked"`
+	StremioMasked    string     `json:"stremio_token_masked"`
+	StremioSource    string     `json:"stremio_token_source,omitempty"`
 	AccessExpiresAt  *time.Time `json:"access_expires_at,omitempty"`
 	RefreshExpiresAt *time.Time `json:"refresh_expires_at,omitempty"`
 	DaysLeft         float64    `json:"days_left"`
@@ -36,15 +39,18 @@ type kartoonsTokensView struct {
 
 func viewKartoonsTokens(s kartoons.Snapshot) kartoonsTokensView {
 	v := kartoonsTokensView{
-		Configured:       s.Configured,
-		AccessMasked:     maskToken(s.AccessToken),
-		RefreshMasked:    maskToken(s.RefreshToken),
-		AccessExpiresAt:  s.AccessExpiresAt,
-		RefreshExpiresAt: s.RefreshExpiresAt,
-		DaysLeft:         s.DaysLeft,
-		LastRefreshedAt:  s.LastRefreshedAt,
-		LastCheckedAt:    s.LastCheckedAt,
-		LastError:        s.LastError,
+		Configured:        s.Configured,
+		StremioConfigured: s.StremioConfigured,
+		AccessMasked:      maskToken(s.AccessToken),
+		RefreshMasked:     maskToken(s.RefreshToken),
+		StremioMasked:     maskToken(s.StremioToken),
+		StremioSource:     s.StremioSource,
+		AccessExpiresAt:   s.AccessExpiresAt,
+		RefreshExpiresAt:  s.RefreshExpiresAt,
+		DaysLeft:          s.DaysLeft,
+		LastRefreshedAt:   s.LastRefreshedAt,
+		LastCheckedAt:     s.LastCheckedAt,
+		LastError:         s.LastError,
 	}
 	switch {
 	case !s.Configured:
@@ -64,11 +70,12 @@ func (h *AdminHandler) GetKartoonsTokens(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, viewKartoonsTokens(kartoons.Default.Status()))
 }
 
-// PutKartoonsTokens replaces the access and refresh tokens (RAM and MongoDB).
+// PutKartoonsTokens replaces the access, refresh, and/or Stremio tokens (RAM and MongoDB).
 func (h *AdminHandler) PutKartoonsTokens(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
+		StremioToken string `json:"stremio_token"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON body")
@@ -84,7 +91,11 @@ func (h *AdminHandler) PutKartoonsTokens(w http.ResponseWriter, r *http.Request)
 	if refresh == "" {
 		refresh = current.RefreshToken
 	}
-	if err := kartoons.Default.SetTokens(ctx, access, refresh); err != nil {
+	stremio := kartoons.ExtractStremioToken(body.StremioToken)
+	if stremio == "" {
+		stremio = current.StremioToken
+	}
+	if err := kartoons.Default.SetAllTokens(ctx, access, refresh, stremio); err != nil {
 		writeError(w, http.StatusInternalServerError, "Could not save tokens: "+err.Error())
 		return
 	}

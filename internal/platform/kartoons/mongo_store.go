@@ -12,9 +12,9 @@ import (
 
 // MongoStore keeps one document, _id "tokens", in the kartoons_auth collection:
 //
-//	access_token, refresh_token       the current pair (edit these to paste new tokens)
+//	access_token, refresh_token, stremio_token  the current tokens (edit these to paste new tokens)
 //	access_expires_at, refresh_expires_at, last_refreshed_at, updated_at   (written by the backend)
-//	force_refresh                     set to true to make the backend refresh on the next health ping
+//	force_refresh                               set to true to make the backend refresh on the next health ping
 type MongoStore struct {
 	col *mongo.Collection
 }
@@ -27,6 +27,7 @@ func (s *MongoStore) Load(ctx context.Context) (Record, error) {
 	var doc struct {
 		Access       string `bson:"access_token"`
 		Refresh      string `bson:"refresh_token"`
+		Stremio      string `bson:"stremio_token"`
 		ForceRefresh bool   `bson:"force_refresh"`
 	}
 	err := s.col.FindOne(ctx, bson.M{"_id": "tokens"}).Decode(&doc)
@@ -36,13 +37,19 @@ func (s *MongoStore) Load(ctx context.Context) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	return Record{Access: doc.Access, Refresh: doc.Refresh, ForceRefresh: doc.ForceRefresh}, nil
+	return Record{
+		Access:       doc.Access,
+		Refresh:      doc.Refresh,
+		Stremio:      doc.Stremio,
+		ForceRefresh: doc.ForceRefresh,
+	}, nil
 }
 
 func (s *MongoStore) Save(ctx context.Context, snap Snapshot) error {
 	set := bson.M{
 		"access_token":  snap.AccessToken,
 		"refresh_token": snap.RefreshToken,
+		"stremio_token": snap.StremioToken,
 		"updated_at":    time.Now().UTC(),
 		"force_refresh": false,
 	}
@@ -72,8 +79,9 @@ func (s *MongoStore) Ensure(ctx context.Context) error {
 		bson.M{"$setOnInsert": bson.M{
 			"access_token":  "",
 			"refresh_token": "",
+			"stremio_token": "",
 			"force_refresh": false,
-			"note":          "Paste access_token and refresh_token here, or use the admin page. The backend reads them on startup and refreshes them.",
+			"note":          "Paste access_token, refresh_token, and stremio_token here, or use the admin page. The backend reads them on startup and refreshes bearer tokens.",
 			"created_at":    time.Now().UTC(),
 		}},
 		options.UpdateOne().SetUpsert(true),

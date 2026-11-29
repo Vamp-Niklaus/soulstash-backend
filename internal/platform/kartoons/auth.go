@@ -20,6 +20,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -29,16 +30,43 @@ import (
 
 const (
 	defaultRefreshURL = "https://api.kartoons.to/api/auth/refresh"
+	// DefaultStremioToken is the fallback Stremio addon token used until overridden in MongoDB or KARTOONS_TOKEN.
+	DefaultStremioToken = "_IZEwoeqSz3BorfYE6feI-EgD91AXqX1nNw7Sn2rkDw"
 	// Renew when the access token has less than this left.
 	refreshMargin = 72 * time.Hour
 	// Do not read MongoDB more often than this from Maintain.
 	syncInterval = 30 * time.Second
 )
 
+// ExtractStremioToken accepts either a raw Stremio token or a manifest/stream URL containing ?token=.
+func ExtractStremioToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") || strings.Contains(s, "token=") {
+		normalized := strings.Replace(s, "stremio://", "https://", 1)
+		if u, err := url.Parse(normalized); err == nil {
+			if tok := strings.TrimSpace(u.Query().Get("token")); tok != "" {
+				return tok
+			}
+		}
+		if idx := strings.Index(s, "token="); idx >= 0 {
+			if vals, err := url.ParseQuery(s[idx:]); err == nil {
+				if tok := strings.TrimSpace(vals.Get("token")); tok != "" {
+					return tok
+				}
+			}
+		}
+	}
+	return s
+}
+
 // Record is what is stored in MongoDB.
 type Record struct {
 	Access       string
 	Refresh      string
+	Stremio      string
 	ForceRefresh bool // set true in the document to make the backend refresh right away
 }
 
@@ -54,15 +82,18 @@ type Store interface {
 
 // Snapshot is the state saved to MongoDB and shown on /health.
 type Snapshot struct {
-	Configured       bool       `json:"configured"`
-	AccessToken      string     `json:"-"`
-	RefreshToken     string     `json:"-"`
-	AccessExpiresAt  *time.Time `json:"access_expires_at,omitempty"`
-	RefreshExpiresAt *time.Time `json:"refresh_expires_at,omitempty"`
-	DaysLeft         float64    `json:"days_left"`
-	LastRefreshedAt  *time.Time `json:"last_refreshed_at,omitempty"`
-	LastCheckedAt    *time.Time `json:"last_checked_at,omitempty"`
-	LastError        string     `json:"last_error,omitempty"`
+	Configured        bool       `json:"configured"`
+	StremioConfigured bool       `json:"stremio_configured"`
+	AccessToken       string     `json:"-"`
+	RefreshToken      string     `json:"-"`
+	StremioToken      string     `json:"-"`
+	StremioSource     string     `json:"stremio_source,omitempty"`
+	AccessExpiresAt   *time.Time `json:"access_expires_at,omitempty"`
+	RefreshExpiresAt  *time.Time `json:"refresh_expires_at,omitempty"`
+	DaysLeft          float64    `json:"days_left"`
+	LastRefreshedAt   *time.Time `json:"last_refreshed_at,omitempty"`
+	LastCheckedAt     *time.Time `json:"last_checked_at,omitempty"`
+	LastError         string     `json:"last_error,omitempty"`
 }
 
 // Manager holds the current token pair and refreshes it.
@@ -70,6 +101,8 @@ type Manager struct {
 	mu            sync.Mutex
 	access        string
 	refresh       string
+	stremio       string
+	stremioSource string
 	refreshURL    string
 	http          *http.Client
 	store         Store
@@ -89,22 +122,30 @@ func newFromEnv() *Manager {
 	if access == "" {
 		access = strings.TrimSpace(os.Getenv("KARTOONS_BEARER"))
 	}
+	stremio := ExtractStremioToken(os.Getenv("KARTOONS_TOKEN"))
+	stremioSource := "env"
+	if stremio == "" {
+		stremio = DefaultStremioToken
+		stremioSource = "default"
+	}
 	refreshURL := strings.TrimSpace(os.Getenv("KARTOONS_REFRESH_URL"))
 	if refreshURL == "" {
 		refreshURL = defaultRefreshURL
 	}
 	return &Manager{
-		access:     access,
-		refresh:    strings.TrimSpace(os.Getenv("KARTOONS_REFRESH_TOKEN")),
-		refreshURL: refreshURL,
-		http:       &http.Client{Timeout: 10 * time.Second},
-		logger:     slog.Default(),
+		access:        access,
+		refresh:       strings.TrimSpace(os.Getenv("KARTOONS_REFRESH_TOKEN")),
+		stremio:       stremio,
+		stremioSource: stremioSource,
+		refreshURL:    refreshURL,
+		http:          &http.Client{Timeout: 10 * time.Second},
+		logger:        slog.Default(),
 	}
 }
 
 // UseStore connects MongoDB and loads the tokens at startup. Rules:
 //   - MongoDB has tokens: they are used (the database is the source of truth).
-//   - MongoDB has no tokens but the env vars do: the env values are copied into MongoDB.
+//   - MongoDB has no tokens (or missing stremio_token) but env/default does: values are copied into MongoDB.
 //   - Neither: an empty kartoons_auth document is created so you know where to add them.
 func (m *Manager) UseStore(ctx context.Context, store Store, logger *slog.Logger) {
 	m.mu.Lock()
@@ -121,15 +162,30 @@ func (m *Manager) UseStore(ctx context.Context, store Store, logger *slog.Logger
 		m.logger.Warn("[Kartoons] could not read saved tokens", slog.String("error", err.Error()))
 		return
 	}
+	needSave := false
 	switch {
 	case rec.Access != "" || rec.Refresh != "":
 		m.access, m.refresh = rec.Access, rec.Refresh
 		m.logger.Info("[Kartoons] loaded tokens from MongoDB", slog.Time("access_expires", tokenExpiry(m.access)))
 	case m.access != "" || m.refresh != "":
 		m.logger.Info("[Kartoons] MongoDB was empty; copying tokens from environment")
-		m.saveLocked()
+		needSave = true
 	default:
 		m.logger.Warn("[Kartoons] no tokens yet; add them in the admin page or in the kartoons_auth document in MongoDB")
+	}
+	if st := ExtractStremioToken(rec.Stremio); st != "" {
+		m.stremio = st
+		m.stremioSource = "db"
+		m.logger.Info("[Kartoons] loaded Stremio token from MongoDB")
+	} else if m.stremio != "" {
+		m.logger.Info("[Kartoons] MongoDB stremio_token was empty; copying active token into MongoDB")
+		needSave = true
+	}
+	if needSave {
+		m.saveLocked()
+		if m.stremio != "" {
+			m.stremioSource = "db"
+		}
 	}
 	m.lastSync = time.Now()
 }
@@ -139,14 +195,48 @@ func (m *Manager) UseStore(ctx context.Context, store Store, logger *slog.Logger
 func (m *Manager) SetTokens(ctx context.Context, access, refresh string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.access = strings.TrimSpace(access)
-	m.refresh = strings.TrimSpace(refresh)
-	m.lastError = ""
+	return m.setAllLocked(ctx, access, refresh, m.stremio)
+}
+
+// SetAllTokens replaces the access, refresh, and Stremio tokens in RAM and MongoDB.
+func (m *Manager) SetAllTokens(ctx context.Context, access, refresh, stremio string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.setAllLocked(ctx, access, refresh, stremio)
+}
+
+func (m *Manager) setAllLocked(ctx context.Context, access, refresh, stremio string) error {
+	nextAccess := strings.TrimSpace(access)
+	nextRefresh := strings.TrimSpace(refresh)
+	nextStremio := ExtractStremioToken(stremio)
+	bearerChanged := nextAccess != m.access || nextRefresh != m.refresh
+
+	m.access = nextAccess
+	m.refresh = nextRefresh
+	if nextStremio != "" || strings.TrimSpace(stremio) == "" {
+		m.stremio = nextStremio
+		if nextStremio == "" {
+			m.stremioSource = ""
+		} else if m.store != nil {
+			m.stremioSource = "db"
+		} else {
+			m.stremioSource = "manual"
+		}
+	}
+	if bearerChanged {
+		m.lastError = ""
+	}
 	if m.store == nil {
 		return nil
 	}
-	snap := m.snapshotLocked()
-	return m.store.Save(ctx, snap)
+	return m.store.Save(ctx, m.snapshotLocked())
+}
+
+// StremioToken returns the active Stremio addon token and its source ("db", "env", or "default").
+func (m *Manager) StremioToken() (string, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stremio, m.stremioSource
 }
 
 // ForceRefresh is used by the admin page to renew the tokens now.
@@ -173,10 +263,13 @@ func (m *Manager) Status() Snapshot {
 
 func (m *Manager) snapshotLocked() Snapshot {
 	s := Snapshot{
-		Configured:   m.access != "" || m.refresh != "",
-		AccessToken:  m.access,
-		RefreshToken: m.refresh,
-		LastError:    m.lastError,
+		Configured:        m.access != "" || m.refresh != "",
+		StremioConfigured: m.stremio != "",
+		AccessToken:       m.access,
+		RefreshToken:      m.refresh,
+		StremioToken:      m.stremio,
+		StremioSource:     m.stremioSource,
+		LastError:         m.lastError,
 	}
 	if t := tokenExpiry(m.access); !t.IsZero() {
 		s.AccessExpiresAt = &t
@@ -218,6 +311,11 @@ func (m *Manager) Maintain(ctx context.Context) {
 				m.lastError = ""
 				m.logger.Info("[Kartoons] picked up tokens edited in MongoDB")
 			}
+			if st := ExtractStremioToken(rec.Stremio); st != "" && st != m.stremio {
+				m.stremio = st
+				m.stremioSource = "db"
+				m.logger.Info("[Kartoons] picked up Stremio token edited in MongoDB")
+			}
 			force = rec.ForceRefresh
 		}
 	}
@@ -235,7 +333,9 @@ func (m *Manager) Maintain(ctx context.Context) {
 // Do sends req with the bearer token for Kartoons hosts. It refreshes the token when it
 // is close to expiry and retries once after a 401. Only use it for requests without a body.
 func (m *Manager) Do(client *http.Client, req *http.Request) (*http.Response, error) {
-	if !isKartoonsHost(req.URL.Hostname()) || !m.Enabled() {
+	// Stremio endpoints authenticate via ?token= or Origin/Referer; attaching Bearer auth or
+	// triggering Bearer refresh on a Stremio 401 causes spurious refresh-endpoint 400 errors.
+	if !isKartoonsHost(req.URL.Hostname()) || strings.HasPrefix(req.URL.Path, "/api/stremio") || !m.Enabled() {
 		return client.Do(req)
 	}
 	ctx := req.Context()
