@@ -27,6 +27,7 @@ type Config struct {
 	CFClearance           string
 	PlaywrightBrowserPath string
 	ViteDevServerOrigin   string
+	RedisURL              string
 	IsProduction          bool
 }
 
@@ -69,6 +70,7 @@ func Load() (*Config, error) {
 		CFClearance:           getEnv("CF_CLEARANCE", ""),
 		PlaywrightBrowserPath: getEnv("PLAYWRIGHT_BROWSERS_PATH", "default"),
 		ViteDevServerOrigin:   getEnv("VITE_DEV_SERVER_ORIGIN", "http://localhost:5173"),
+		RedisURL:              strings.TrimSpace(getEnv("REDIS_URL", "")),
 		IsProduction:          isProd,
 	}
 

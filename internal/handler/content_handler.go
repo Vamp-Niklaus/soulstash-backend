@@ -19,6 +19,7 @@ import (
 
 	"soulstash/internal/middleware"
 	"soulstash/internal/platform/mongodb"
+	"soulstash/internal/platform/rediscache"
 	"soulstash/internal/platform/tmdb"
 	"soulstash/internal/repository"
 	"soulstash/internal/service"
@@ -58,6 +59,12 @@ type ContentHandler struct {
 
 	upcomingCacheMu sync.RWMutex
 	upcomingCache   map[string]*homeCacheEntry
+
+	redisCache *rediscache.Cache
+}
+
+func (h *ContentHandler) SetRedisCache(rc *rediscache.Cache) {
+	h.redisCache = rc
 }
 
 func (h *ContentHandler) SetDatabase(db *mongo.Database) {
@@ -1388,6 +1395,17 @@ func (h *ContentHandler) GetPersonDetail(w http.ResponseWriter, r *http.Request)
 	}
 	h.personDetailCacheMu.RUnlock()
 
+	if h.redisCache != nil {
+		var rData map[string]any
+		if h.redisCache.GetJSON(r.Context(), "person:detail:"+cacheKey, &rData) && rData != nil {
+			h.personDetailCacheMu.Lock()
+			h.personDetailCache[cacheKey] = &personCreditsCacheEntry{data: rData, expiresAt: time.Now().Add(1 * time.Hour)}
+			h.personDetailCacheMu.Unlock()
+			writeJSON(w, http.StatusOK, rData)
+			return
+		}
+	}
+
 	params := map[string]string{"append_to_response": "combined_credits,images"}
 	data, err := h.tmdbClient.Get(r.Context(), fmt.Sprintf("/3/person/%s", id), params)
 	if err != nil {
@@ -1416,6 +1434,10 @@ func (h *ContentHandler) GetPersonDetail(w http.ResponseWriter, r *http.Request)
 	}
 	h.personDetailCacheMu.Unlock()
 
+	if h.redisCache != nil {
+		h.redisCache.SetJSONAsync("person:detail:"+cacheKey, data, 1*time.Hour)
+	}
+
 	writeJSON(w, http.StatusOK, data)
 }
 
@@ -1433,6 +1455,17 @@ func (h *ContentHandler) GetPersonCredits(w http.ResponseWriter, r *http.Request
 		return
 	}
 	h.personCreditsCacheMu.RUnlock()
+
+	if h.redisCache != nil {
+		var rData map[string]any
+		if h.redisCache.GetJSON(r.Context(), "person:credits:"+cacheKey, &rData) && rData != nil {
+			h.personCreditsCacheMu.Lock()
+			h.personCreditsCache[cacheKey] = &personCreditsCacheEntry{data: rData, expiresAt: time.Now().Add(1 * time.Hour)}
+			h.personCreditsCacheMu.Unlock()
+			writeJSON(w, http.StatusOK, rData)
+			return
+		}
+	}
 
 	data, err := h.tmdbClient.Get(r.Context(), fmt.Sprintf("/3/person/%s/combined_credits", id), requestQueryParams(r))
 	if err != nil {
@@ -1456,6 +1489,10 @@ func (h *ContentHandler) GetPersonCredits(w http.ResponseWriter, r *http.Request
 		expiresAt: time.Now().Add(1 * time.Hour),
 	}
 	h.personCreditsCacheMu.Unlock()
+
+	if h.redisCache != nil {
+		h.redisCache.SetJSONAsync("person:credits:"+cacheKey, data, 1*time.Hour)
+	}
 
 	writeJSON(w, http.StatusOK, data)
 }
@@ -1857,6 +1894,17 @@ func (h *ContentHandler) GetUpcoming(w http.ResponseWriter, r *http.Request) {
 	}
 	h.upcomingCacheMu.RUnlock()
 
+	if h.redisCache != nil {
+		var rData map[string]any
+		if h.redisCache.GetJSON(r.Context(), "upcoming:"+cacheKey, &rData) && rData != nil {
+			h.upcomingCacheMu.Lock()
+			h.upcomingCache[cacheKey] = &homeCacheEntry{data: rData, expiresAt: time.Now().Add(20 * time.Minute)}
+			h.upcomingCacheMu.Unlock()
+			writeJSON(w, http.StatusOK, rData)
+			return
+		}
+	}
+
 	anticipated := h.getAnticipatedUpcoming(r.Context())
 	anticipatedSet := make(map[string]bool, len(anticipated))
 	for _, a := range anticipated {
@@ -1944,6 +1992,10 @@ func (h *ContentHandler) GetUpcoming(w http.ResponseWriter, r *http.Request) {
 	}
 	h.upcomingCacheMu.Unlock()
 
+	if h.redisCache != nil {
+		h.redisCache.SetJSONAsync("upcoming:"+cacheKey, payload, 20*time.Minute)
+	}
+
 	writeJSON(w, http.StatusOK, payload)
 }
 
@@ -2014,6 +2066,17 @@ func (h *ContentHandler) GetHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.homeCacheMu.RUnlock()
+
+	if h.redisCache != nil {
+		var rData map[string]any
+		if h.redisCache.GetJSON(r.Context(), fmt.Sprintf("home:%d", adminMode), &rData) && rData != nil {
+			h.homeCacheMu.Lock()
+			h.homeCache[adminMode] = &homeCacheEntry{data: rData, expiresAt: time.Now().Add(15 * time.Minute)}
+			h.homeCacheMu.Unlock()
+			writeJSON(w, http.StatusOK, rData)
+			return
+		}
+	}
 
 	// In adult mode: fetch discovery adult feeds in 10-page parallel batches until at least 18 titles are found
 	if adminMode == 2 {
@@ -2223,6 +2286,10 @@ func (h *ContentHandler) GetHome(w http.ResponseWriter, r *http.Request) {
 		expiresAt: time.Now().Add(15 * time.Minute),
 	}
 	h.homeCacheMu.Unlock()
+
+	if h.redisCache != nil {
+		h.redisCache.SetJSONAsync(fmt.Sprintf("home:%d", adminMode), payload, 15*time.Minute)
+	}
 
 	writeJSON(w, http.StatusOK, payload)
 }

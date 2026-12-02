@@ -13,6 +13,7 @@ import (
 	"soulstash/internal/platform/email"
 	"soulstash/internal/platform/kartoons"
 	"soulstash/internal/platform/mongodb"
+	"soulstash/internal/platform/rediscache"
 	"soulstash/internal/platform/tmdb"
 	"soulstash/internal/platform/traffic"
 	"soulstash/internal/repository"
@@ -82,7 +83,11 @@ func main() {
 	}
 
 	// External Clients
+	redisCache := rediscache.New(cfg.RedisURL, logger)
 	tmdbClient := tmdb.NewClient(cfg.TMDBBaseURL, cfg.TMDBBearerToken)
+	if aware, ok := tmdbClient.(tmdb.RedisAwareClient); ok && redisCache != nil {
+		aware.SetRedisCache(redisCache)
+	}
 	brevoClient := email.NewBrevoClient(cfg.BrevoAPIKey)
 
 	// Engines & Services
@@ -103,6 +108,9 @@ func main() {
 	authHandler := handler.NewAuthHandler(authSvc, cfg.JWTSecret)
 	collectionHandler := handler.NewCollectionHandler(collectionSvc, cfg.JWTSecret, userRepo)
 	contentHandler := handler.NewContentHandler(tmdbClient, ratingsSvc, adultEngine, userRepo, cfg.JWTSecret, cfg.WatchmodeAPIKey)
+	if redisCache != nil {
+		contentHandler.SetRedisCache(redisCache)
+	}
 	if mongoClient != nil {
 		contentHandler.SetDatabase(mongoClient.Database())
 	}

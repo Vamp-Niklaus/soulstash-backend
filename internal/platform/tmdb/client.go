@@ -10,11 +10,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"soulstash/internal/platform/rediscache"
 )
 
 type Client interface {
 	Get(ctx context.Context, endpoint string, queryParams map[string]string) (map[string]any, error)
 	GetRaw(ctx context.Context, endpoint string, queryParams map[string]string) ([]byte, error)
+}
+
+type RedisAwareClient interface {
+	Client
+	SetRedisCache(rc *rediscache.Cache)
 }
 
 type cacheEntry struct {
@@ -28,6 +35,11 @@ type tmdbClient struct {
 	httpClient  *http.Client
 	cacheMu     sync.RWMutex
 	cache       map[string]cacheEntry
+	redisCache  *rediscache.Cache
+}
+
+func (c *tmdbClient) SetRedisCache(rc *rediscache.Cache) {
+	c.redisCache = rc
 }
 
 func NewClient(baseURL, bearerToken string) Client {
@@ -103,6 +115,16 @@ func (c *tmdbClient) GetRaw(ctx context.Context, endpoint string, queryParams ma
 	}
 	c.cacheMu.RUnlock()
 
+	if c.redisCache != nil {
+		if raw, ok := c.redisCache.GetBytes(ctx, "tmdb:"+cacheKey); ok {
+			ttl := cacheTTLForEndpoint(endpoint)
+			c.cacheMu.Lock()
+			c.cache[cacheKey] = cacheEntry{data: raw, expiresAt: now.Add(ttl)}
+			c.cacheMu.Unlock()
+			return raw, nil
+		}
+	}
+
 	url := fmt.Sprintf("%s%s", c.baseURL, endpoint)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -154,6 +176,10 @@ func (c *tmdbClient) GetRaw(ctx context.Context, endpoint string, queryParams ma
 	}
 	c.cache[cacheKey] = cacheEntry{data: body, expiresAt: now.Add(ttl)}
 	c.cacheMu.Unlock()
+
+	if c.redisCache != nil {
+		c.redisCache.SetBytesAsync("tmdb:"+cacheKey, body, ttl)
+	}
 
 	return body, nil
 }
