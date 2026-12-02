@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -15,22 +17,68 @@ type Client interface {
 	GetRaw(ctx context.Context, endpoint string, queryParams map[string]string) ([]byte, error)
 }
 
+type cacheEntry struct {
+	data      []byte
+	expiresAt time.Time
+}
+
 type tmdbClient struct {
 	baseURL     string
 	bearerToken string
 	httpClient  *http.Client
+	cacheMu     sync.RWMutex
+	cache       map[string]cacheEntry
 }
 
 func NewClient(baseURL, bearerToken string) Client {
 	cleanURL := strings.TrimRight(baseURL, "/")
 	cleanURL = strings.ReplaceAll(cleanURL, "api.themoviedb.org", "api.tmdb.org")
+	transport := &http.Transport{
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 50,
+		IdleConnTimeout:     90 * time.Second,
+	}
 	return &tmdbClient{
 		baseURL:     cleanURL,
 		bearerToken: bearerToken,
 		httpClient: &http.Client{
-			Timeout: 15 * time.Second,
+			Timeout:   15 * time.Second,
+			Transport: transport,
 		},
+		cache: make(map[string]cacheEntry),
 	}
+}
+
+func cacheTTLForEndpoint(endpoint string) time.Duration {
+	if strings.HasPrefix(endpoint, "/3/search/") {
+		return 5 * time.Minute
+	}
+	return 15 * time.Minute
+}
+
+func buildCacheKey(endpoint string, queryParams map[string]string) string {
+	if len(queryParams) == 0 {
+		return endpoint
+	}
+	keys := make([]string, 0, len(queryParams))
+	for k, v := range queryParams {
+		if v != "" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(endpoint)
+	b.WriteByte('?')
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte('&')
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(queryParams[k])
+	}
+	return b.String()
 }
 
 func (c *tmdbClient) Get(ctx context.Context, endpoint string, queryParams map[string]string) (map[string]any, error) {
@@ -46,6 +94,15 @@ func (c *tmdbClient) Get(ctx context.Context, endpoint string, queryParams map[s
 }
 
 func (c *tmdbClient) GetRaw(ctx context.Context, endpoint string, queryParams map[string]string) ([]byte, error) {
+	cacheKey := buildCacheKey(endpoint, queryParams)
+	now := time.Now()
+	c.cacheMu.RLock()
+	if entry, ok := c.cache[cacheKey]; ok && now.Before(entry.expiresAt) {
+		c.cacheMu.RUnlock()
+		return entry.data, nil
+	}
+	c.cacheMu.RUnlock()
+
 	url := fmt.Sprintf("%s%s", c.baseURL, endpoint)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -78,5 +135,25 @@ func (c *tmdbClient) GetRaw(ctx context.Context, endpoint string, queryParams ma
 		return nil, fmt.Errorf("TMDB API error with status %d", resp.StatusCode)
 	}
 
-	return io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	ttl := cacheTTLForEndpoint(endpoint)
+	c.cacheMu.Lock()
+	if len(c.cache) > 2500 {
+		for k, v := range c.cache {
+			if now.After(v.expiresAt) {
+				delete(c.cache, k)
+			}
+		}
+		if len(c.cache) > 2500 {
+			c.cache = make(map[string]cacheEntry)
+		}
+	}
+	c.cache[cacheKey] = cacheEntry{data: body, expiresAt: now.Add(ttl)}
+	c.cacheMu.Unlock()
+
+	return body, nil
 }

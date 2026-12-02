@@ -52,6 +52,12 @@ type ContentHandler struct {
 
 	personCreditsCacheMu sync.RWMutex
 	personCreditsCache   map[string]*personCreditsCacheEntry
+
+	personDetailCacheMu sync.RWMutex
+	personDetailCache   map[string]*personCreditsCacheEntry
+
+	upcomingCacheMu sync.RWMutex
+	upcomingCache   map[string]*homeCacheEntry
 }
 
 func (h *ContentHandler) SetDatabase(db *mongo.Database) {
@@ -78,8 +84,10 @@ func NewContentHandler(
 		userRepo:        userRepo,
 		jwtSecret:       jwtSecret,
 		watchmodeAPIKey: watchmodeKey,
-		homeCache:       make(map[int]*homeCacheEntry),
+		homeCache:          make(map[int]*homeCacheEntry),
 		personCreditsCache: make(map[string]*personCreditsCacheEntry),
+		personDetailCache:  make(map[string]*personCreditsCacheEntry),
+		upcomingCache:      make(map[string]*homeCacheEntry),
 	}
 	setGlobalLetterboxdContentHandler(handler)
 	return handler
@@ -1369,6 +1377,17 @@ func (h *ContentHandler) GetSeriesSeason(w http.ResponseWriter, r *http.Request)
 
 func (h *ContentHandler) GetPersonDetail(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	adminMode := h.searchAdminMode(r)
+	cacheKey := fmt.Sprintf("%s:%d", id, adminMode)
+
+	h.personDetailCacheMu.RLock()
+	if cached, ok := h.personDetailCache[cacheKey]; ok && cached != nil && time.Now().Before(cached.expiresAt) {
+		h.personDetailCacheMu.RUnlock()
+		writeJSON(w, http.StatusOK, cached.data)
+		return
+	}
+	h.personDetailCacheMu.RUnlock()
+
 	params := map[string]string{"append_to_response": "combined_credits,images"}
 	data, err := h.tmdbClient.Get(r.Context(), fmt.Sprintf("/3/person/%s", id), params)
 	if err != nil {
@@ -1376,7 +1395,7 @@ func (h *ContentHandler) GetPersonDetail(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if credits, ok := data["combined_credits"].(map[string]any); ok {
-		h.filterPersonCredits(credits, h.searchAdminMode(r))
+		h.filterPersonCredits(credits, adminMode)
 		if h.ratingsSvc != nil {
 			if cast, ok := credits["cast"].([]any); ok {
 				credits["cast"] = enrichTopCredits(r.Context(), h.ratingsSvc, cast, 25)
@@ -1386,6 +1405,17 @@ func (h *ContentHandler) GetPersonDetail(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
+
+	h.personDetailCacheMu.Lock()
+	if len(h.personDetailCache) > 1000 {
+		h.personDetailCache = make(map[string]*personCreditsCacheEntry)
+	}
+	h.personDetailCache[cacheKey] = &personCreditsCacheEntry{
+		data:      data,
+		expiresAt: time.Now().Add(1 * time.Hour),
+	}
+	h.personDetailCacheMu.Unlock()
+
 	writeJSON(w, http.StatusOK, data)
 }
 
@@ -1817,6 +1847,15 @@ func (h *ContentHandler) GetUpcoming(w http.ResponseWriter, r *http.Request) {
 	page := parsePositiveInt(r.URL.Query().Get("page"), 1)
 	adminMode := h.searchAdminMode(r)
 	today := time.Now().UTC().Format("2006-01-02")
+	cacheKey := fmt.Sprintf("%d:%d:%s", page, adminMode, today)
+
+	h.upcomingCacheMu.RLock()
+	if cached, ok := h.upcomingCache[cacheKey]; ok && cached != nil && time.Now().Before(cached.expiresAt) {
+		h.upcomingCacheMu.RUnlock()
+		writeJSON(w, http.StatusOK, cached.data)
+		return
+	}
+	h.upcomingCacheMu.RUnlock()
 
 	anticipated := h.getAnticipatedUpcoming(r.Context())
 	anticipatedSet := make(map[string]bool, len(anticipated))
@@ -1884,7 +1923,7 @@ func (h *ContentHandler) GetUpcoming(w http.ResponseWriter, r *http.Request) {
 		totalPages = 500
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"movies":        items,
 		"results":       items,
 		"page":          page,
@@ -1893,7 +1932,19 @@ func (h *ContentHandler) GetUpcoming(w http.ResponseWriter, r *http.Request) {
 		"pagination": map[string]int{
 			"page": page, "limit": len(items), "total": totalResults, "pages": totalPages,
 		},
-	})
+	}
+
+	h.upcomingCacheMu.Lock()
+	if len(h.upcomingCache) > 200 {
+		h.upcomingCache = make(map[string]*homeCacheEntry)
+	}
+	h.upcomingCache[cacheKey] = &homeCacheEntry{
+		data:      payload,
+		expiresAt: time.Now().Add(20 * time.Minute),
+	}
+	h.upcomingCacheMu.Unlock()
+
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (h *ContentHandler) GetGenres(w http.ResponseWriter, r *http.Request) {
