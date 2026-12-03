@@ -1121,7 +1121,17 @@ func uniquePopularItems(items []map[string]any) []map[string]any {
 
 func (h *ContentHandler) GetMovieDetail(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	params := map[string]string{"append_to_response": "videos,credits,recommendations,images", "include_image_language": "en,null"}
+	adminMode := h.searchAdminMode(r)
+	cacheKey := fmt.Sprintf("movie:detail:%s:%d", id, adminMode)
+	if h.redisCache != nil {
+		var rData map[string]any
+		if h.redisCache.GetJSON(r.Context(), cacheKey, &rData) && rData != nil {
+			writeJSON(w, http.StatusOK, rData)
+			return
+		}
+	}
+
+	params := map[string]string{"append_to_response": "videos,images", "include_image_language": "en,null"}
 	data, err := h.tmdbClient.Get(r.Context(), fmt.Sprintf("/3/movie/%s", id), params)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "Movie not found")
@@ -1136,6 +1146,10 @@ func (h *ContentHandler) GetMovieDetail(w http.ResponseWriter, r *http.Request) 
 	rating, _ := h.ratingsSvc.ResolveRating(r.Context(), tmdbID, "Movie", imdbID, &voteAvg)
 	if rating != nil {
 		data["imdb_rating"] = rating.ImdbRating
+	}
+
+	if h.redisCache != nil {
+		h.redisCache.SetJSONAsync(cacheKey, data, 15*time.Minute)
 	}
 
 	writeJSON(w, http.StatusOK, data)
@@ -1353,7 +1367,17 @@ func (h *ContentHandler) processAndScoreSeriesCredits(data map[string]any) {
 
 func (h *ContentHandler) GetSeriesDetail(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	params := map[string]string{"append_to_response": "videos,credits,recommendations,external_ids,images", "include_image_language": "en,null"}
+	adminMode := h.searchAdminMode(r)
+	cacheKey := fmt.Sprintf("series:detail:%s:%d", id, adminMode)
+	if h.redisCache != nil {
+		var rData map[string]any
+		if h.redisCache.GetJSON(r.Context(), cacheKey, &rData) && rData != nil {
+			writeJSON(w, http.StatusOK, rData)
+			return
+		}
+	}
+
+	params := map[string]string{"append_to_response": "videos,external_ids,images", "include_image_language": "en,null"}
 	data, err := h.tmdbClient.Get(r.Context(), fmt.Sprintf("/3/tv/%s", id), params)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "Series not found")
@@ -1371,6 +1395,10 @@ func (h *ContentHandler) GetSeriesDetail(w http.ResponseWriter, r *http.Request)
 	rating, _ := h.ratingsSvc.ResolveRating(r.Context(), tmdbID, "Series", imdbID, &voteAvg)
 	if rating != nil {
 		data["imdb_rating"] = rating.ImdbRating
+	}
+
+	if h.redisCache != nil {
+		h.redisCache.SetJSONAsync(cacheKey, data, 15*time.Minute)
 	}
 
 	writeJSON(w, http.StatusOK, data)
@@ -1808,6 +1836,15 @@ func (h *ContentHandler) getAnticipatedUpcoming(ctx context.Context) []map[strin
 		return anticipatedUpcomingCache
 	}
 
+	if h.redisCache != nil {
+		var rItems []map[string]any
+		if h.redisCache.GetJSON(ctx, "upcoming:anticipated:v1", &rItems) && len(rItems) > 0 {
+			anticipatedUpcomingCache = rItems
+			anticipatedUpcomingTime = time.Now()
+			return rItems
+		}
+	}
+
 	items := make([]map[string]any, len(anticipatedUpcomingMovieIDs))
 	var wg sync.WaitGroup
 	for i, id := range anticipatedUpcomingMovieIDs {
@@ -1849,6 +1886,9 @@ func (h *ContentHandler) getAnticipatedUpcoming(ctx context.Context) []map[strin
 
 	anticipatedUpcomingCache = valid
 	anticipatedUpcomingTime = time.Now()
+	if h.redisCache != nil && len(valid) > 0 {
+		h.redisCache.SetJSONAsync("upcoming:anticipated:v1", valid, 6*time.Hour)
+	}
 	return valid
 }
 
