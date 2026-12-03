@@ -60,6 +60,9 @@ type ContentHandler struct {
 	upcomingCacheMu sync.RWMutex
 	upcomingCache   map[string]*homeCacheEntry
 
+	similarCacheMu sync.RWMutex
+	similarCache   map[string]*homeCacheEntry
+
 	redisCache *rediscache.Cache
 }
 
@@ -95,6 +98,7 @@ func NewContentHandler(
 		personCreditsCache: make(map[string]*personCreditsCacheEntry),
 		personDetailCache:  make(map[string]*personCreditsCacheEntry),
 		upcomingCache:      make(map[string]*homeCacheEntry),
+		similarCache:       make(map[string]*homeCacheEntry),
 	}
 	setGlobalLetterboxdContentHandler(handler)
 	return handler
@@ -183,12 +187,34 @@ func (h *ContentHandler) GetSimilarSeries(w http.ResponseWriter, r *http.Request
 }
 
 func (h *ContentHandler) getSimilarContent(w http.ResponseWriter, r *http.Request, id, mediaType string) {
+	tStart := time.Now()
 	page := parsePositiveInt(r.URL.Query().Get("page"), 1)
+	adminMode := h.searchAdminMode(r)
+	cacheKey := fmt.Sprintf("similar:%s:%s:%d:%d", mediaType, id, page, adminMode)
+
+	h.similarCacheMu.RLock()
+	if cached, ok := h.similarCache[cacheKey]; ok && cached != nil && time.Now().Before(cached.expiresAt) {
+		h.similarCacheMu.RUnlock()
+		writeJSON(w, http.StatusOK, cached.data)
+		return
+	}
+	h.similarCacheMu.RUnlock()
+
+	if h.redisCache != nil {
+		var rData map[string]any
+		if h.redisCache.GetJSON(r.Context(), cacheKey, &rData) && rData != nil {
+			h.similarCacheMu.Lock()
+			h.similarCache[cacheKey] = &homeCacheEntry{data: rData, expiresAt: time.Now().Add(20 * time.Minute)}
+			h.similarCacheMu.Unlock()
+			writeJSON(w, http.StatusOK, rData)
+			return
+		}
+	}
+
 	parentEndpoint := fmt.Sprintf("/3/movie/%s", id)
 	if mediaType == "tv" {
 		parentEndpoint = fmt.Sprintf("/3/tv/%s", id)
 	}
-	adminMode := h.searchAdminMode(r)
 	if parent, err := h.tmdbClient.Get(r.Context(), parentEndpoint, map[string]string{"language": "en-US"}); err == nil && parent != nil {
 		if !searchItemVisible(parent, adminMode, h.adultEngine) || h.hasSuppressedCollectionPart(r, parent, adminMode) {
 			writeJSON(w, http.StatusOK, emptySimilarResponse(page))
@@ -268,9 +294,11 @@ func (h *ContentHandler) getSimilarContent(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	tEnrichStart := time.Now()
 	if h.ratingsSvc != nil {
 		filtered = enrichSliceOfMaps(r.Context(), h.ratingsSvc, filtered)
 	}
+	enrichMs := time.Since(tEnrichStart).Milliseconds()
 
 	soulstashTotalPages := (tmdbTotalPages + 2) / 3
 	hasMore := len(filtered) > 0 && page < soulstashTotalPages
@@ -291,6 +319,22 @@ func (h *ContentHandler) getSimilarContent(w http.ResponseWriter, r *http.Reques
 		"has_more":      hasMore,
 		"hasMore":       hasMore,
 	}
+
+	h.similarCacheMu.Lock()
+	if len(h.similarCache) > 500 {
+		h.similarCache = make(map[string]*homeCacheEntry)
+	}
+	h.similarCache[cacheKey] = &homeCacheEntry{data: resp, expiresAt: time.Now().Add(20 * time.Minute)}
+	h.similarCacheMu.Unlock()
+
+	if h.redisCache != nil {
+		h.redisCache.SetJSONAsync(cacheKey, resp, 20*time.Minute)
+	}
+
+	if totalMs := time.Since(tStart).Milliseconds(); totalMs > 400 {
+		fmt.Printf("[Timing] getSimilarContent(%s/%s p%d): total=%dms enrich=%dms items=%d\n", mediaType, id, page, totalMs, enrichMs, len(filtered))
+	}
+
 	writeJSON(w, http.StatusOK, resp)
 }
 

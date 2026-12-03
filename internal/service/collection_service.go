@@ -248,7 +248,9 @@ func (s *collectionService) DeleteCollection(ctx context.Context, userID, collec
 }
 
 func (s *collectionService) AddMovie(ctx context.Context, userID, collectionID string, movie map[string]any, clientVersion *int) (*CollectionMutationResult, error) {
+	tStart := time.Now()
 	user, err := s.repo.GetUser(ctx, userID)
+	getUserMs := time.Since(tStart).Milliseconds()
 	if err != nil {
 		return nil, err
 	}
@@ -269,7 +271,8 @@ func (s *collectionService) AddMovie(ctx context.Context, userID, collectionID s
 		}
 	}
 
-	// Enrich ratings if missing before storing
+	// Enrich ratings if missing before storing (bounded to 1.5s so OMDb never stalls the mutation)
+	var resolveMs int64
 	if s.ratingsSvc != nil && tmdbID > 0 {
 		hasImdb := getFloat(movie["imdb_rating"]) > 0 && getFloat(movie["imdb_rating"]) < InvalidImdbSentinel
 		hasVote := getFloat(movie["vote_average"]) > 0 && getFloat(movie["vote_average"]) < InvalidImdbSentinel
@@ -283,7 +286,11 @@ func (s *collectionService) AddMovie(ctx context.Context, userID, collectionID s
 				va := getFloat(movie["vote_average"])
 				seedVoteAvg = &va
 			}
-			rec, err := s.ratingsSvc.ResolveRating(ctx, tmdbID, mediaType, imdbID, seedVoteAvg)
+			tRes := time.Now()
+			rCtx, rCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			rec, err := s.ratingsSvc.ResolveRating(rCtx, tmdbID, mediaType, imdbID, seedVoteAvg)
+			rCancel()
+			resolveMs = time.Since(tRes).Milliseconds()
 			if err == nil && rec != nil {
 				applyRatingRecordToMovieMap(movie, rec)
 			}
@@ -295,8 +302,13 @@ func (s *collectionService) AddMovie(ctx context.Context, userID, collectionID s
 	user.Collections[idx].MovieCount = len(user.Collections[idx].Movies)
 	user.Collections[idx].UpdatedAt = time.Now()
 
+	tUpd := time.Now()
 	if err := s.repo.UpdateCollections(ctx, userID, user.Collections); err != nil {
 		return nil, err
+	}
+	updMs := time.Since(tUpd).Milliseconds()
+	if totalMs := time.Since(tStart).Milliseconds(); totalMs > 300 {
+		fmt.Printf("[Timing] AddMovie(%s): total=%dms getUser=%dms resolveRating=%dms update=%dms\n", collectionID, totalMs, getUserMs, resolveMs, updMs)
 	}
 
 	stale := clientVersion != nil && *clientVersion != user.CollectionVersion
@@ -311,7 +323,9 @@ func (s *collectionService) AddMovie(ctx context.Context, userID, collectionID s
 }
 
 func (s *collectionService) RemoveMovie(ctx context.Context, userID, collectionID string, contentID any, clientVersion *int) (*CollectionMutationResult, error) {
+	tStart := time.Now()
 	user, err := s.repo.GetUser(ctx, userID)
+	getUserMs := time.Since(tStart).Milliseconds()
 	if err != nil {
 		return nil, err
 	}
@@ -335,8 +349,13 @@ func (s *collectionService) RemoveMovie(ctx context.Context, userID, collectionI
 	user.Collections[idx].MovieCount = len(filtered)
 	user.Collections[idx].UpdatedAt = time.Now()
 
+	tUpd := time.Now()
 	if err := s.repo.UpdateCollections(ctx, userID, user.Collections); err != nil {
 		return nil, err
+	}
+	updMs := time.Since(tUpd).Milliseconds()
+	if totalMs := time.Since(tStart).Milliseconds(); totalMs > 300 {
+		fmt.Printf("[Timing] RemoveMovie(%s): total=%dms getUser=%dms update=%dms\n", collectionID, totalMs, getUserMs, updMs)
 	}
 
 	stale := clientVersion != nil && *clientVersion != user.CollectionVersion
