@@ -22,7 +22,8 @@ func TrafficLogging(buf *traffic.Buffer) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			path := r.URL.Path
-			if strings.HasPrefix(path, "/images") ||
+			if path == "/health" ||
+				strings.HasPrefix(path, "/images") ||
 				strings.HasPrefix(path, "/assets") ||
 				strings.HasPrefix(path, "/js") ||
 				strings.HasPrefix(path, "/favicon") ||
